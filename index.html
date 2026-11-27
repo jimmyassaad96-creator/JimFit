@@ -21862,9 +21862,11 @@
         Array.isArray(ex.sets_detail) && ex.sets_detail.length
           ? ex.sets_detail.map((s, i) => e(React.Fragment, { key: i },
               e("span", { style: styles.setChip },
-                e("span", { style: styles.setChipReps }, s.isTimed ? (s.duration != null ? s.duration : s.reps) : s.reps),
-                s.isTimed ? "s" : " × ",
-                s.isTimed ? null : (s.isBodyweight ? "Bodyweight" : `${s.weight}kg`)
+                e("span", { style: styles.setChipReps }, programSetAmount(s)),
+                s.isTimed ? null
+                  : s.isBodyweight ? " × Bodyweight"
+                  : (s.weight != null && s.weight !== "") ? ` × ${s.weight}kg`
+                  : (typeof s.reps === "number" || /^\d+–\d+$/.test(String(s.reps)) ? " reps" : null)
               ),
               s.rest ? e(RestTimerChip, { seconds: s.rest }) : null
             ))
@@ -21938,17 +21940,22 @@
     const isBodyweight = fromDetail && ex.sets_detail.some((s) => s.isBodyweight);
     const [rows, setRows] = useState(() => (
       fromDetail
-        ? ex.sets_detail.map((s) => ({
-            repsOrSeconds: String(isTimed ? (s.duration != null ? s.duration : s.reps) : s.reps),
-            weight: isBodyweight ? "0" : "",
-            rest: s.rest != null ? s.rest : null
-          }))
-        : Array.from({ length: Math.max(1, Number(ex.sets) || 1) }, () => ({
-            repsOrSeconds: String(ex.reps || ""),
-            weight: "",
-            rest: ex.rest_seconds != null ? ex.rest_seconds : null
-          }))
+        ? ex.sets_detail.map((s) => {
+            const target = String(isTimed ? (s.duration != null ? s.duration : s.reps) : s.reps);
+            return { target, repsOrSeconds: /^\d+(\.\d+)?$/.test(target.trim()) ? target.trim() : "", weight: isBodyweight ? "0" : "", rest: s.rest != null ? s.rest : null };
+          })
+        : Array.from({ length: Math.max(1, Number(ex.sets) || 1) }, () => {
+            const target = String(ex.reps || "");
+            return { target, repsOrSeconds: /^\d+(\.\d+)?$/.test(target.trim()) ? target.trim() : "", weight: "", rest: ex.rest_seconds != null ? ex.rest_seconds : null };
+          })
     ));
+    // Nov 27 2026: a plan set like "8–10" or "45 min" isn't a number the log
+    // can store, so that set shows a small reps box (hinted with the plan)
+    // for what was actually done, instead of failing the save.
+    const needsRepsInput = rows.some((r) => !/^\d+(\.\d+)?$/.test(String(r.target).trim()));
+    function updateReps(idx, val) {
+      setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, repsOrSeconds: val } : r)));
+    }
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState("");
     const [saved, setSaved] = useState(false);
@@ -21966,7 +21973,7 @@
           ? { duration: reps, weight, rest: r.rest, isTimed: true, ...(isBodyweight ? { isBodyweight: true } : {}) }
           : { reps, weight, rest: r.rest, ...(isBodyweight ? { isBodyweight: true } : {}) };
       }).filter((s) => (isTimed ? s.duration > 0 : s.reps > 0) && !Number.isNaN(s.weight) && s.weight >= 0);
-      if (cleanSets.length === 0) { setError(isBodyweight ? "Something went wrong with this exercise's sets." : "Enter the weight you used for at least one set."); return; }
+      if (cleanSets.length === 0) { setError(needsRepsInput ? `Enter the ${isTimed ? "seconds" : "reps"}${isBodyweight ? "" : " and weight"} for at least one set.` : (isBodyweight ? "Something went wrong with this exercise's sets." : "Enter the weight you used for at least one set.")); return; }
       setSaving(true); setError("");
       const payload = {
         date: todayISO(),
@@ -21996,7 +22003,14 @@
           isBodyweight ? "Log today's reps for this bodyweight move." : `Enter what you actually ${isTimed ? "held" : "lifted"} today, per set.`),
         e("div", { style: { display: "flex", flexDirection: "column", gap: 8 } },
           rows.map((r, i) => e("div", { key: i, style: { display: "flex", alignItems: "center", gap: 8 } },
-            e("span", { style: { ...styles.setChip, flexShrink: 0 } }, `${r.repsOrSeconds}${isTimed ? "s" : " reps"}`),
+            needsRepsInput
+              ? e("input", {
+                  type: "text", inputMode: "numeric", placeholder: r.target ? `${r.target}` : (isTimed ? "sec" : "reps"),
+                  "aria-label": isTimed ? "Seconds done" : "Reps done",
+                  style: { ...styles.input, width: 92, flexShrink: 0, padding: "8px 10px", fontSize: 14 },
+                  value: r.repsOrSeconds, onChange: (ev) => updateReps(i, ev.target.value)
+                })
+              : e("span", { style: { ...styles.setChip, flexShrink: 0 } }, `${r.repsOrSeconds}${isTimed ? "s" : " reps"}`),
             !isBodyweight && e("input", {
               type: "text", inputMode: "decimal", placeholder: "kg", autoFocus: i === 0,
               style: { ...styles.input, flex: 1, padding: "8px 10px", fontSize: 14 },
@@ -22681,8 +22695,35 @@
   // any exercise saved before `sets_detail` existed. `sets_detail` (the new
   // jsonb column, same per-set shape as workout_entries.sets) is always the
   // source of truth for anything saved through this form now.
+  // Nov 27 2026, Jimmy: "when i copy and the app paste it i cant save
+  // changes" — a program's reps aren't always one number: "8–10", "12–15",
+  // "45 min", "30 m". The form used to force every set through Number(),
+  // so any range or time turned into NaN and the save failed with "Add at
+  // least one valid set". This keeps a plain number as a number (so logs,
+  // charts and volume math are unchanged), tidies a range to "8–10", and
+  // keeps short text like "45 min" as typed. Returns null when empty/0.
+  function normalizeProgramReps(raw) {
+    const t = String(raw == null ? "" : raw).trim();
+    if (!t) return null;
+    if (/^\d+(\.\d+)?$/.test(t)) { const n = Number(t); return n > 0 ? n : null; }
+    const range = t.match(/^(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)$/i);
+    if (range) return (Number(range[1]) > 0 || Number(range[2]) > 0) ? `${range[1]}–${range[2]}` : null;
+    return t.length <= 30 ? t : t.slice(0, 30);
+  }
+  // How one program set's reps/seconds reads on a chip: a number of
+  // seconds gets "s", text ("45 min", "8–10") shows exactly as written.
+  function programSetAmount(s) {
+    if (s.isTimed) {
+      const d = s.duration != null ? s.duration : s.reps;
+      return typeof d === "number" ? `${d}s` : String(d == null ? "" : d);
+    }
+    return String(s.reps == null ? "" : s.reps);
+  }
+
   function summarizeSetsDetail(sets, isTimed, isBodyweight) {
-    const reps = sets.map((s) => (isTimed ? `${s.duration}s` : s.reps)).join("x");
+    const repParts = sets.map((s) => (isTimed ? programSetAmount(s) : s.reps));
+    const allText = repParts.some((r) => typeof r !== "number" && !/s$/.test(String(r)));
+    const reps = allText && repParts.every((r) => String(r) === String(repParts[0])) ? String(repParts[0]) : repParts.join("x");
     const weight = isBodyweight ? "Bodyweight" : sets.map((s) => (s.weight != null ? s.weight : "")).join("x");
     const rest = sets.length && sets[0].rest != null ? sets[0].rest : null;
     return { sets: sets.length, reps, weight, rest_seconds: rest };
@@ -22767,7 +22808,9 @@
         ),
         values.sets.map((s, i) => e("div", { key: i, style: { ...styles.setRow, ...(isBodyweight ? { gridTemplateColumns: "26px 1fr 1fr 24px" } : {}) } },
           e("span", { style: styles.setIndex }, i + 1),
-          e("input", { type: "number", min: "0", value: s.reps, onChange: (ev) => updateSet(i, "reps", ev.target.value), style: styles.setInput, placeholder: isTimed ? "30" : "8" }),
+          // Nov 27 2026: plain text (was type=number) — a number input
+          // shows "8–10" or "45 min" as blank and can't type a dash.
+          e("input", { type: "text", autoComplete: "off", value: s.reps, onChange: (ev) => updateSet(i, "reps", ev.target.value), style: styles.setInput, placeholder: isTimed ? "30" : "8 or 8-10" }),
           !isBodyweight && e("input", { type: "number", min: "0", step: "0.5", value: s.weight, onChange: (ev) => updateSet(i, "weight", ev.target.value), style: styles.setInput, placeholder: "60" }),
           e("input", { type: "number", min: "0", value: s.rest, onChange: (ev) => updateSet(i, "rest", ev.target.value), style: styles.setInput, placeholder: "90" }),
           e("button", { style: styles.rowDelete, onClick: () => removeSet(i), disabled: values.sets.length === 1, "aria-label": "Remove set" }, e(Icon, { name: "x", size: 14 }))
@@ -22868,6 +22911,12 @@
     // which day's label is being edited right now.
     const [renamingDay, setRenamingDay] = useState(null);
     const [dayNameDraft, setDayNameDraft] = useState("");
+    // Nov 27 2026, Jimmy: "i cant copy and paste the workout where ever i
+    // want" — the copy icon on a day or an exercise now opens a small
+    // "Copy to" panel (pick the week — existing or new — and the day)
+    // instead of only cloning in place. { kind: "day"|"item", weekLabel,
+    // dayLabel, item, destWeek, newWeek, destDay, newDay, busy }.
+    const [copyTo, setCopyTo] = useState(null);
     // Sept 11 2026, Jimmy: "i cant press the copy and see the paste" — the
     // duplicate-exercise button worked, but the new row just silently
     // appeared wherever it landed in a long list, so it looked like nothing
@@ -23041,6 +23090,7 @@
           // anyway) and null otherwise.
           sets_detail: it.sets_detail ? it.sets_detail.map((s) => ({ ...s, weight: s.isBodyweight ? 0 : null })) : null,
           sets: it.sets, reps: it.reps, rest_seconds: it.rest_seconds, notes: it.notes,
+          no_weight_log: !!it.no_weight_log,
           order_index: it.order_index
         }));
         const { data: newItemRows, error: itemsInsertErr } = await sb.from("client_program_items").insert(itemPayload).select();
@@ -23090,6 +23140,7 @@
     function closeItemForm() {
       setAddTarget(null); setNewDayFor(null); setAddingWeek(false); setEditTarget(null);
       setForm(BLANK_CUSTOM_ITEM_FORM); setError(""); setRenamingDay(null); setSavedFlash(false);
+      setCopyTo(null);
     }
 
     function openRenameDay(weekLabel, dayLabel) {
@@ -23176,7 +23227,8 @@
         // with its set instead of repeating one value across every row.
         const bw = (it.weight || "").trim().toLowerCase() === "bodyweight";
         const count = it.sets || 1;
-        const repsParts = String(it.reps || "").split(/x/i).map((s) => s.trim()).filter(Boolean);
+        const repsRaw = String(it.reps || "").trim();
+        const repsParts = (/^\d+(\s*x\s*\d+)+$/i.test(repsRaw) ? repsRaw.split(/x/i) : [repsRaw]).map((s) => s.trim()).filter(Boolean);
         const weightParts = bw ? [] : String(it.weight || "").split(/x/i).map((s) => s.trim()).filter(Boolean);
         setForm({
           weekLabel: it.week_label, dayLabel: it.day_label, exercise: it.exercise,
@@ -23237,6 +23289,151 @@
     // pattern for a client's own hand-written program. Lands right after the
     // exercise it was copied from (not always at the very end of the whole
     // program) so "tweak the copy" means scrolling zero pixels to find it.
+    // Inserts several rows at one spot and renumbers order_index after it —
+    // same idea as insertOrderedItem above, for a whole copied day.
+    async function insertOrderedItems(newItems, insertAt) {
+      const ordered = [...items];
+      ordered.splice(insertAt, 0, ...newItems);
+      const renumbered = ordered.map((r, i) => ({ ...r, order_index: i }));
+      const oldById = new Map(items.map((r) => [r.id, r.order_index]));
+      const newIds = new Set(newItems.map((r) => r.id));
+      const changed = renumbered.filter((r) => newIds.has(r.id) || oldById.get(r.id) !== r.order_index);
+      setItems(renumbered);
+      if (sb && changed.length) {
+        await Promise.all(changed.map((r) => sb.from("client_program_items").update({ order_index: r.order_index }).eq("id", r.id)));
+      }
+    }
+
+    const NEW_WEEK = "__new_week__";
+    const NEW_DAY = "__new_day__";
+    function weekLabelsInOrder() {
+      const out = [];
+      items.forEach((r) => { if (!out.includes(r.week_label)) out.push(r.week_label); });
+      return out;
+    }
+    function dayLabelsIn(weekLabel) {
+      const out = [];
+      items.forEach((r) => { if (r.week_label === weekLabel && !out.includes(r.day_label)) out.push(r.day_label); });
+      return out;
+    }
+    function openCopyDay(weekLabel, dayLabel) {
+      closeItemForm();
+      setCopyTo({ kind: "day", weekLabel, dayLabel, destWeek: weekLabel, newWeek: "", newDay: `${dayLabel} (copy)`, busy: false });
+    }
+    function openCopyItem(it) {
+      closeItemForm();
+      setCopyTo({ kind: "item", item: it, weekLabel: it.week_label, dayLabel: it.day_label, destWeek: it.week_label, newWeek: "", destDay: it.day_label, newDay: "", busy: false });
+    }
+    // Where the copy will land, resolved from the panel's picks.
+    function copyTarget(ct) {
+      const week = ct.destWeek === NEW_WEEK ? ct.newWeek.trim() : ct.destWeek;
+      const day = ct.kind === "day" ? ct.newDay.trim() : (ct.destDay === NEW_DAY ? ct.newDay.trim() : ct.destDay);
+      return { week, day };
+    }
+    async function handleCopyToConfirm() {
+      if (!copyTo || !sb || !program || copyTo.busy) return;
+      const { week, day } = copyTarget(copyTo);
+      if (!week) { setError("Type a name for the new week."); return; }
+      if (!day) { setError("Type a name for the day."); return; }
+      const src = copyTo.kind === "day"
+        ? items.filter((r) => r.week_label === copyTo.weekLabel && r.day_label === copyTo.dayLabel)
+        : [copyTo.item];
+      if (src.length === 0) { setCopyTo(null); return; }
+      setError("");
+      setCopyTo({ ...copyTo, busy: true });
+      const payload = src.map((it, i) => ({
+        program_id: program.id, client_name: clientName,
+        week_label: week, day_label: day, exercise: it.exercise,
+        sets_detail: it.sets_detail || null,
+        sets: it.sets, reps: it.reps, rest_seconds: it.rest_seconds, notes: it.notes,
+        weight: it.weight, no_weight_log: !!it.no_weight_log,
+        order_index: items.length + i
+      }));
+      const { data, error: err } = await sb.from("client_program_items").insert(payload).select();
+      if (err || !data || !data.length) {
+        setCopyTo((prev) => (prev ? { ...prev, busy: false } : prev));
+        setError(`Couldn't copy that. Try again.${err && err.message ? ` (${err.message})` : ""}`);
+        return;
+      }
+      // Lands at the end of that day if it already exists (or right after
+      // the source exercise when copying within its own day), otherwise at
+      // the end of that week, otherwise as a new week at the very end.
+      let insertAt = items.length;
+      const srcIdx = copyTo.kind === "item" ? items.findIndex((r) => r.id === copyTo.item.id) : -1;
+      if (copyTo.kind === "item" && week === copyTo.weekLabel && day === copyTo.dayLabel && srcIdx !== -1) {
+        insertAt = srcIdx + 1;
+      } else {
+        let lastDay = -1, lastWeek = -1;
+        items.forEach((r, i) => {
+          if (r.week_label === week) { lastWeek = i; if (r.day_label === day) lastDay = i; }
+        });
+        if (lastDay !== -1) insertAt = lastDay + 1;
+        else if (lastWeek !== -1) insertAt = lastWeek + 1;
+      }
+      const ordered = [...data].sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
+      await insertOrderedItems(ordered, insertAt);
+      setCopyTo(null);
+      if (activeWeek !== "all" && activeWeek !== week) setActiveWeek(week);
+      setJustDuplicatedId(ordered[0].id);
+    }
+    // The inline "Copy to" panel — shared by a day header and an exercise row.
+    function renderCopyToPanel() {
+      if (!copyTo) return null;
+      const weeks = weekLabelsInOrder();
+      const { week, day } = copyTarget(copyTo);
+      const destDays = copyTo.destWeek === NEW_WEEK ? [] : dayLabelsIn(copyTo.destWeek);
+      const dayExists = copyTo.kind === "day" && week && day && items.some((r) => r.week_label === week && r.day_label === day);
+      const label = { fontFamily: "'Inter', sans-serif", fontSize: 10.5, fontWeight: 700, color: C.ink3, letterSpacing: "0.05em", textTransform: "uppercase", marginBottom: 4, display: "block" };
+      const what = copyTo.kind === "day" ? `${copyTo.dayLabel} (${items.filter((r) => r.week_label === copyTo.weekLabel && r.day_label === copyTo.dayLabel).length} exercises)` : copyTo.item.exercise;
+      return e("div", { style: { ...styles.sessionForm, marginTop: 8, marginBottom: 0, borderLeft: `2px solid ${C.brand}` } },
+        e("div", { style: { display: "flex", alignItems: "center", gap: 6, marginBottom: 10 } },
+          e(Icon, { name: "copy", size: 13, color: C.brand }),
+          e("span", { style: { fontSize: 13, fontWeight: 700, color: C.ink, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, `Copy ${what}`)
+        ),
+        e("label", { style: label }, "To week"),
+        e("select", {
+          "aria-label": "Copy to week", value: copyTo.destWeek, style: { ...styles.input, width: "100%" },
+          onChange: (ev) => {
+            const v = ev.target.value;
+            const firstDay = v === NEW_WEEK ? NEW_DAY : (dayLabelsIn(v).includes(copyTo.dayLabel) ? copyTo.dayLabel : (dayLabelsIn(v)[0] || NEW_DAY));
+            const nextDayName = copyTo.kind === "day"
+              ? (v === copyTo.weekLabel ? `${copyTo.dayLabel} (copy)` : copyTo.dayLabel)
+              : (firstDay === NEW_DAY ? copyTo.dayLabel : copyTo.newDay);
+            setCopyTo({ ...copyTo, destWeek: v, destDay: firstDay, newDay: nextDayName });
+          }
+        },
+          weeks.map((w) => e("option", { key: w, value: w }, w)),
+          e("option", { value: NEW_WEEK }, "+ New week…")
+        ),
+        copyTo.destWeek === NEW_WEEK && e("input", {
+          autoFocus: true, placeholder: "New week name (e.g. Week 3)", value: copyTo.newWeek,
+          onChange: (ev) => setCopyTo({ ...copyTo, newWeek: ev.target.value }),
+          style: { ...styles.input, width: "100%", marginTop: 8 }
+        }),
+        e("label", { style: { ...label, marginTop: 12 } }, copyTo.kind === "day" ? "Day name" : "To day"),
+        copyTo.kind === "item" && copyTo.destWeek !== NEW_WEEK && e("select", {
+          "aria-label": "Copy to day", value: copyTo.destDay, style: { ...styles.input, width: "100%" },
+          onChange: (ev) => setCopyTo({ ...copyTo, destDay: ev.target.value, newDay: ev.target.value === NEW_DAY && !copyTo.newDay ? copyTo.dayLabel : copyTo.newDay })
+        },
+          destDays.map((d) => e("option", { key: d, value: d }, d)),
+          e("option", { value: NEW_DAY }, "+ New day…")
+        ),
+        (copyTo.kind === "day" || copyTo.destDay === NEW_DAY || copyTo.destWeek === NEW_WEEK) && e("input", {
+          placeholder: "Day name (e.g. Day 1: Push)", value: copyTo.newDay,
+          onChange: (ev) => setCopyTo({ ...copyTo, newDay: ev.target.value }),
+          style: { ...styles.input, width: "100%", marginTop: copyTo.kind === "item" && copyTo.destWeek !== NEW_WEEK ? 8 : 0 }
+        }),
+        dayExists && e("p", { style: { margin: "8px 0 0", fontSize: 12, color: C.ink3 } }, `"${day}" already exists in ${week} — these exercises will be added to the end of it.`),
+        e("div", { style: { display: "flex", gap: 8, marginTop: 12 } },
+          e("button", {
+            style: { ...styles.saveBtn, marginTop: 0, flex: 1, ...((copyTo.busy || !week || !day) ? styles.btnDisabled : {}) },
+            disabled: copyTo.busy || !week || !day, onClick: handleCopyToConfirm
+          }, copyTo.busy ? "Copying…" : "Copy here"),
+          e("button", { style: { ...styles.demoLinkBtn, padding: "0 10px", display: "flex", alignItems: "center", gap: 4 }, onClick: () => { setCopyTo(null); setError(""); } }, e(Icon, { name: "back", size: 13 }), "Cancel")
+        )
+      );
+    }
+
     async function handleDuplicateItem(it) {
       if (!sb || !program) return;
       setError("");
@@ -23245,7 +23442,7 @@
         week_label: it.week_label, day_label: it.day_label, exercise: it.exercise,
         sets_detail: it.sets_detail || null,
         sets: it.sets, reps: it.reps, rest_seconds: it.rest_seconds, notes: it.notes,
-        weight: it.weight, order_index: items.length
+        weight: it.weight, no_weight_log: !!it.no_weight_log, order_index: items.length
       };
       const { data, error: err } = await sb.from("client_program_items").insert([payload]).select();
       if (err || !data) { setError(`Couldn't duplicate that exercise. Try again.${err && err.message ? ` (${err.message})` : ""}`); return; }
@@ -23269,7 +23466,7 @@
         week_label: weekLabel, day_label: newLabel, exercise: it.exercise,
         sets_detail: it.sets_detail || null,
         sets: it.sets, reps: it.reps, rest_seconds: it.rest_seconds, notes: it.notes,
-        weight: it.weight, order_index: items.length + i
+        weight: it.weight, no_weight_log: !!it.no_weight_log, order_index: items.length + i
       }));
       const { data, error: err } = await sb.from("client_program_items").insert(payload).select();
       if (err || !data) { setError("Couldn't duplicate that day. Try again."); return; }
@@ -23334,11 +23531,12 @@
       const cleanSets = form.sets.map((s) => {
         const rest = s.rest ? Number(s.rest) : null;
         const weight = form.isBodyweight ? 0 : (s.weight === "" ? null : Number(s.weight));
+        const amount = normalizeProgramReps(s.reps);
         return form.isTimed
-          ? { duration: Number(s.reps), weight, rest, isTimed: true, ...(form.isBodyweight ? { isBodyweight: true } : {}) }
-          : { reps: Number(s.reps), weight, rest, ...(form.isBodyweight ? { isBodyweight: true } : {}) };
-      }).filter((s) => (form.isTimed ? s.duration > 0 : s.reps > 0));
-      if (cleanSets.length === 0) { setError(`Add at least one valid set (${form.isTimed ? "seconds" : "reps"} > 0).`); return; }
+          ? { duration: amount, weight: Number.isNaN(weight) ? null : weight, rest: Number.isNaN(rest) ? null : rest, isTimed: true, ...(form.isBodyweight ? { isBodyweight: true } : {}) }
+          : { reps: amount, weight: Number.isNaN(weight) ? null : weight, rest: Number.isNaN(rest) ? null : rest, ...(form.isBodyweight ? { isBodyweight: true } : {}) };
+      }).filter((s) => (form.isTimed ? s.duration != null : s.reps != null));
+      if (cleanSets.length === 0) { setError(`Add ${form.isTimed ? "the seconds" : "the reps"} for at least one set (e.g. 10, 8-10 or 45 min).`); return; }
 
       setError(""); setSaving(true);
       const summary = summarizeSetsDetail(cleanSets, form.isTimed, form.isBodyweight);
@@ -23578,9 +23776,10 @@
                 : e("div", { style: styles.dayHead }, day.label),
               canManage && e("div", { style: { display: "flex", gap: 2, flexShrink: 0 } },
                 !(renamingDay && renamingDay.weekLabel === week.label && renamingDay.dayLabel === day.label) && e("button", { style: styles.editBtn, onClick: () => openRenameDay(week.label, day.label), "aria-label": "Rename day", title: "Rename this day" }, e(Icon, { name: "edit", size: 13 })),
-                e("button", { style: styles.editBtn, onClick: () => handleDuplicateDay(week.label, day.label), "aria-label": "Duplicate day", title: "Duplicate this day within the same week" }, e(Icon, { name: "copy", size: 13 }))
+                e("button", { style: styles.editBtn, onClick: () => openCopyDay(week.label, day.label), "aria-label": "Copy day", title: "Copy this day to any week" }, e(Icon, { name: "copy", size: 13 }))
               )
             ),
+            canManage && copyTo && copyTo.kind === "day" && copyTo.weekLabel === week.label && copyTo.dayLabel === day.label && renderCopyToPanel(),
             e("div", { style: { display: "flex", flexDirection: "column", gap: 8, marginTop: 8 } },
               day.rows.map((ex) => {
                 // Sept 11 2026, Jimmy: "add an exercise where i want and
@@ -23600,7 +23799,7 @@
                     : editingHere
                     ? e(ProgramSetsForm, { values: form, onChange: setForm, onSave: handleSaveItem, onCancel: closeItemForm, saving, showWeekField: false, showDayField: false, saveLabel: "Save changes", contextLabel: `Editing under ${week.label} · ${day.label}` })
                     : e(ProgramExerciseRow, {
-                        ex, canManage, onEdit: openEditItem, onDelete: requestDeleteItem, onDuplicate: handleDuplicateItem, canEditWeight: true, onWeightSave: handleWeightSave,
+                        ex, canManage, onEdit: openEditItem, onDelete: requestDeleteItem, onDuplicate: openCopyItem, canEditWeight: true, onWeightSave: handleWeightSave,
                         // Sept 14 2026, Jimmy: testing this from the Owner's
                         // edit view of a client's program (where he was
                         // looking right at these rows' pencil/copy/trash
@@ -23616,7 +23815,8 @@
                         onLogWeight: () => setLogTarget({ ex, contextLabel: `${program.title} — ${week.label} · ${day.label}` }),
                         justDuplicated: justDuplicatedId === ex.id,
                         rowRef: (node) => { if (node) rowRefs.current[ex.id] = node; else delete rowRefs.current[ex.id]; }
-                      })
+                      }),
+                  canManage && copyTo && copyTo.kind === "item" && copyTo.item && copyTo.item.id === ex.id && renderCopyToPanel()
                 );
               })
             ),
